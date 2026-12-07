@@ -21,3 +21,6 @@ dist-ssr
 *.sln
 *.sw?
 .env
+.dev.vars
+.wrangler
+export/

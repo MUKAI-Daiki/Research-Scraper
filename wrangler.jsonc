@@ -1,0 +1,63 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "research-scraper",
+	"main": "worker/index.ts",
+	"compatibility_date": "2026-11-30",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"observability": {
+		"enabled": true,
+		"redact_query_string": true,
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1
+		},
+		"traces": {
+			"enabled": true,
+			"head_sampling_rate": 0.1
+		}
+	},
+	"assets": {
+		"directory": "./dist",
+		"not_found_handling": "single-page-application",
+		"binding": "ASSETS",
+		"run_worker_first": [
+			"/api/*"
+		]
+	},
+	"routes": [
+		{
+			"pattern": "research-scraper.ritan-lab.jp",
+			"custom_domain": true
+		}
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "research-scraper-db",
+			"database_id": "282fff94-2792-40c1-864a-11bfba5f22b0"
+		}
+	],
+	"triggers": {
+		"crons": [
+			"0 18 * * *"
+		]
+	},
+	"vars": {
+		"APP_ORIGIN": "https://research-scraper.ritan-lab.jp",
+		"ALLOWED_EMAIL_DOMAIN": "nua.ac.jp",
+		"NEWS_PROVIDER": "gnews",
+		"NEWS_LANGUAGE": "ja",
+		"NEWS_COUNTRY": "jp",
+		"NEWS_PAGE_SIZE": "10",
+		"NEWS_MAX_PAGES": "3",
+		"STUDENT_MAX_PER_SEARCH": "100",
+		"STUDENT_DAILY_ITEM_LIMIT": "100",
+		"TEACHER_MAX_PER_SEARCH": "100",
+		"TEACHER_DAILY_ITEM_LIMIT": "500",
+		"COMPLIANCE_RECHECK_HOURS": "24",
+		"COMPLIANCE_MAX_PER_RUN": "1000",
+		"GEMINI_MODEL": "gemini-3.5-flash-lite"
+	}
+}

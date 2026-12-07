@@ -7,15 +7,31 @@ import SearchPanel from '@/components/SearchPanel';
 import DataList from '@/components/DataList';
 import CodingPanel from '@/components/CodingPanel';
 import TagModal from '@/components/TagModal';
-import { supabase } from '@/lib/supabase';
+import {
+  addAdminComment,
+  addAdminLabel,
+  assignCoding,
+  createCode,
+  deleteAdminComment,
+  deleteAdminLabel,
+  deleteCode,
+  deleteCoding,
+  fetchCodes,
+  fetchSearchCodings,
+  fetchSearches,
+  fetchSearchFeedback,
+  fetchSearchItems,
+  updateCodingMemo,
+} from '@/lib/api';
 import { executeSearch } from '@/services/searchService';
-import { LayoutList, Tags } from 'lucide-react';
+import { Layers, LayoutList, Tags } from 'lucide-react';
 import type {
   Search, ScrapedItem, QualitativeCode, ItemCoding,
   ScrapedItemWithCodes, SearchQuery,
 } from '@/types';
 
 const AdminConsole = lazy(() => import('@/components/AdminConsole'));
+const ScatWorkspace = lazy(() => import('@/components/ScatWorkspace'));
 const PrivacyPolicy = lazy(() => import('@/components/PrivacyPolicy'));
 const TermsOfService = lazy(() => import('@/components/TermsOfService'));
 
@@ -79,9 +95,10 @@ function AppContent() {
 }
 
 function ResearchStudioView({ onShowAdmin }: { onShowAdmin?: () => void }) {
-  const { user } = useAuth();
+  const { user, isAdmin, updateDailyUsed } = useAuth();
   const { addToast } = useToast();
 
+  const [workspaceMode, setWorkspaceMode] = useState<'scrape' | 'scat'>('scrape');
   const [searches, setSearches] = useState<Search[]>([]);
   const [activeSearchId, setActiveSearchId] = useState<string | null>(null);
   const [items, setItems] = useState<ScrapedItem[]>([]);
@@ -114,173 +131,213 @@ function ResearchStudioView({ onShowAdmin }: { onShowAdmin?: () => void }) {
 
   const loadSearches = useCallback(async () => {
     if (!user) return;
-    const { data, error } = await supabase
-      .from('searches')
-      .select('id, query_and, query_or, query_not, selected_sources, total_results, created_at')
-      .order('created_at', { ascending: false });
-    if (error) { addToast('検索履歴の読み込みに失敗しました', 'error'); return; }
-    setSearches(data || []);
+    try {
+      const data = await fetchSearches();
+      setSearches(data);
+    } catch {
+      addToast('検索履歴の読み込みに失敗しました', 'error');
+    }
   }, [user, addToast]);
 
   const loadCodes = useCallback(async () => {
     if (!user) return;
-    const { data, error } = await supabase
-      .from('qualitative_codes')
-      .select('*')
-      .order('created_at', { ascending: true });
-    if (error) { addToast('コードの読み込みに失敗しました', 'error'); return; }
-    setCodes(data || []);
+    try {
+      const data = await fetchCodes();
+      setCodes(data);
+    } catch {
+      addToast('コードの読み込みに失敗しました', 'error');
+    }
   }, [user, addToast]);
 
   const loadItemsForSearch = useCallback(async (searchId: string) => {
-    const { data, error } = await supabase
-      .from('scraped_items')
-      .select('*')
-      .eq('search_id', searchId)
-      .order('created_at', { ascending: true });
-    if (error) { addToast('データの読み込みに失敗しました', 'error'); return; }
-    setItems(data || []);
+    try {
+      const data = await fetchSearchItems(searchId);
+      setItems(data);
+    } catch {
+      addToast('データの読み込みに失敗しました', 'error');
+    }
   }, [addToast]);
 
-  const loadCodings = useCallback(async (itemIds: string[]) => {
-    if (itemIds.length === 0) { setCodings([]); return; }
-    const { data, error } = await supabase
-      .from('item_codings')
-      .select('*, code:qualitative_codes(*)')
-      .in('item_id', itemIds);
-    if (error) { addToast('コーディングの読み込みに失敗しました', 'error'); return; }
-    setCodings((data || []).map((d: Record<string, unknown>) => ({
-      ...(d as unknown as ItemCoding),
-      code: d.code as QualitativeCode,
-    })));
+  const loadCodings = useCallback(async (searchId: string | null) => {
+    if (!searchId) { setCodings([]); return; }
+    try {
+      const data = await fetchSearchCodings(searchId);
+      setCodings(data);
+    } catch {
+      addToast('コーディングの読み込みに失敗しました', 'error');
+    }
   }, [addToast]);
 
   useEffect(() => {
     if (user) { loadSearches(); loadCodes(); }
   }, [user, loadSearches, loadCodes]);
 
-  useEffect(() => {
-    if (activeSearchId) { loadItemsForSearch(activeSearchId); }
-    else { setItems([]); setCodings([]); }
-  }, [activeSearchId, loadItemsForSearch]);
-
-  const loadAdminFeedback = useCallback(async (itemIds: string[]) => {
-    if (itemIds.length === 0) { setAdminLabelsMap(new Map()); setAdminCommentsMap(new Map()); return; }
-    const [labelsRes, commentsRes] = await Promise.all([
-      supabase.from('admin_labels').select('id, item_id, label_name, color_hex').in('item_id', itemIds),
-      supabase.from('admin_comments').select('id, item_id, comment_text, created_at').in('item_id', itemIds).order('created_at', { ascending: true }),
-    ]);
-    const lm = new Map<string, { id: string; label_name: string; color_hex: string }[]>();
-    for (const l of (labelsRes.data || [])) {
-      const arr = lm.get(l.item_id) || [];
-      arr.push({ id: l.id, label_name: l.label_name, color_hex: l.color_hex });
-      lm.set(l.item_id, arr);
+  const loadAdminFeedback = useCallback(async (searchId: string | null) => {
+    if (!searchId) { setAdminLabelsMap(new Map()); setAdminCommentsMap(new Map()); return; }
+    try {
+      const { labels, comments } = await fetchSearchFeedback(searchId);
+      const lm = new Map<string, { id: string; label_name: string; color_hex: string }[]>();
+      for (const l of labels) {
+        const arr = lm.get(l.item_id) || [];
+        arr.push({ id: l.id, label_name: l.label_name, color_hex: l.color_hex });
+        lm.set(l.item_id, arr);
+      }
+      setAdminLabelsMap(lm);
+      const cm = new Map<string, { id: string; comment_text: string; created_at: string }[]>();
+      for (const c of comments) {
+        const arr = cm.get(c.item_id) || [];
+        arr.push({ id: c.id, comment_text: c.comment_text, created_at: c.created_at });
+        cm.set(c.item_id, arr);
+      }
+      setAdminCommentsMap(cm);
+    } catch {
+      setAdminLabelsMap(new Map());
+      setAdminCommentsMap(new Map());
     }
-    setAdminLabelsMap(lm);
-    const cm = new Map<string, { id: string; comment_text: string; created_at: string }[]>();
-    for (const c of (commentsRes.data || [])) {
-      const arr = cm.get(c.item_id) || [];
-      arr.push({ id: c.id, comment_text: c.comment_text, created_at: c.created_at });
-      cm.set(c.item_id, arr);
-    }
-    setAdminCommentsMap(cm);
   }, []);
 
   useEffect(() => {
-    const ids = items.map(i => i.id);
-    loadCodings(ids);
-    loadAdminFeedback(ids);
-  }, [items, loadCodings, loadAdminFeedback]);
+    if (activeSearchId) {
+      loadItemsForSearch(activeSearchId);
+      loadCodings(activeSearchId);
+      loadAdminFeedback(activeSearchId);
+    } else {
+      setItems([]);
+      setCodings([]);
+      setAdminLabelsMap(new Map());
+      setAdminCommentsMap(new Map());
+    }
+  }, [activeSearchId, loadItemsForSearch, loadCodings, loadAdminFeedback]);
 
   const handleSearch = async (query: SearchQuery) => {
     setSearching(true);
     try {
-      const results = await executeSearch(query);
-      const { data: searchRow, error: searchErr } = await supabase
-        .from('searches')
-        .insert({
-          query_and: query.queryAnd, query_or: query.queryOr,
-          query_not: query.queryNot, selected_sources: query.selectedSources,
-          total_results: results.length,
-        })
-        .select()
-        .maybeSingle();
+      const { search, items: collectedItems, quota, warnings } = await executeSearch(query);
+      warnings.forEach(w => addToast(w, 'error'));
+      if (!search) return;
 
-      if (searchErr || !searchRow) { addToast('検索の保存に失敗しました', 'error'); return; }
+      if (quota) updateDailyUsed(quota.daily_used);
+      setSearches(prev => [search, ...prev.filter(s => s.id !== search.id)]);
+      setActiveSearchId(search.id);
+      setSelectedItemId(null);
 
-      if (results.length > 0) {
-        const rows = results.map(r => ({
-          search_id: searchRow.id, source_type: r.source_type, title: r.title,
-          content: r.content, url: r.url, author_name: r.author_name,
-          published_at: r.published_at, raw_metadata: r.raw_metadata,
-        }));
-        const { error: itemsErr } = await supabase.from('scraped_items').insert(rows);
-        if (itemsErr) { addToast('データの保存に失敗しました', 'error'); return; }
-      }
-
-      await loadSearches();
-      setActiveSearchId(searchRow.id);
-      addToast(`${results.length}件のデータを収集しました`, 'success');
-    } catch {
-      addToast('検索中にエラーが発生しました', 'error');
+      const remaining = quota
+        ? `（本日の残り ${Math.max(quota.daily_limit - quota.daily_used, 0)} 件）`
+        : '';
+      addToast(`${collectedItems.length}件のデータを収集しました${remaining}`, 'success');
+    } catch (e) {
+      addToast(e instanceof Error && e.message ? e.message : '検索中にエラーが発生しました', 'error');
     } finally {
       setSearching(false);
     }
   };
 
   const handleCreateCode = async (name: string, colorHex: string, description: string) => {
-    const { data, error } = await supabase
-      .from('qualitative_codes')
-      .insert({ name, color_hex: colorHex, description })
-      .select()
-      .maybeSingle();
-    if (error || !data) { addToast('コードの作成に失敗しました', 'error'); return; }
-    setCodes(prev => [...prev, data as QualitativeCode]);
-    addToast(`コード「${name}」を作成しました`, 'success');
+    try {
+      const data = await createCode(name, colorHex, description);
+      setCodes(prev => [...prev, data]);
+      addToast(`コード「${name}」を作成しました`, 'success');
+    } catch {
+      addToast('コードの作成に失敗しました', 'error');
+    }
   };
 
   const handleDeleteCode = async (id: string) => {
-    const { error } = await supabase.from('qualitative_codes').delete().eq('id', id);
-    if (error) { addToast('コードの削除に失敗しました', 'error'); return; }
-    setCodes(prev => prev.filter(c => c.id !== id));
-    setCodings(prev => prev.filter(c => c.code_id !== id));
-    if (activeCodeFilter === id) setActiveCodeFilter(null);
+    try {
+      await deleteCode(id);
+      setCodes(prev => prev.filter(c => c.id !== id));
+      setCodings(prev => prev.filter(c => c.code_id !== id));
+      if (activeCodeFilter === id) setActiveCodeFilter(null);
+    } catch {
+      addToast('コードの削除に失敗しました', 'error');
+    }
   };
 
   const handleToggleCode = async (itemId: string, codeId: string) => {
     const existing = codings.find(c => c.item_id === itemId && c.code_id === codeId);
     if (existing) {
       setCodings(prev => prev.filter(c => c.id !== existing.id));
-      const { error } = await supabase.from('item_codings').delete().eq('id', existing.id);
-      if (error) {
+      try {
+        await deleteCoding(existing.id);
+      } catch {
         addToast('コードの解除に失敗しました', 'error');
-        await loadCodings(items.map(i => i.id));
+        await loadCodings(activeSearchId);
       }
     } else {
-      const code = codes.find(c => c.id === codeId);
-      if (!code) return;
-      const { data, error } = await supabase
-        .from('item_codings')
-        .insert({ item_id: itemId, code_id: codeId })
-        .select()
-        .maybeSingle();
-      if (error || !data) {
+      try {
+        const created = await assignCoding(itemId, codeId);
+        setCodings(prev => [...prev, created]);
+      } catch {
         addToast('コードの付与に失敗しました', 'error');
-        return;
       }
-      setCodings(prev => [...prev, { ...(data as unknown as ItemCoding), code }]);
     }
   };
 
   const handleSaveMemo = async (codingId: string, memo: string) => {
     setCodings(prev => prev.map(c => c.id === codingId ? { ...c, memo } : c));
-    const { error } = await supabase.from('item_codings').update({ memo }).eq('id', codingId);
-    if (error) {
+    try {
+      await updateCodingMemo(codingId, memo);
+      addToast('メモを保存しました', 'success');
+    } catch {
       addToast('メモの保存に失敗しました', 'error');
-      await loadCodings(items.map(i => i.id));
-      return;
+      await loadCodings(activeSearchId);
     }
-    addToast('メモを保存しました', 'success');
+  };
+
+  const handleAddAdminLabel = async (itemId: string, labelName: string, colorHex: string) => {
+    try {
+      const label = await addAdminLabel(itemId, labelName, colorHex);
+      setAdminLabelsMap(prev => {
+        const next = new Map(prev);
+        const list = next.get(itemId) ?? [];
+        next.set(itemId, [...list, { id: label.id, label_name: label.label_name, color_hex: label.color_hex }]);
+        return next;
+      });
+      addToast('共有用ラベルを追加しました', 'success');
+    } catch {
+      addToast('ラベルの追加に失敗しました', 'error');
+    }
+  };
+
+  const handleDeleteAdminLabel = async (labelId: string, itemId: string) => {
+    try {
+      await deleteAdminLabel(labelId);
+      setAdminLabelsMap(prev => {
+        const next = new Map(prev);
+        next.set(itemId, (next.get(itemId) ?? []).filter(l => l.id !== labelId));
+        return next;
+      });
+    } catch {
+      addToast('ラベルの削除に失敗しました', 'error');
+    }
+  };
+
+  const handleAddAdminComment = async (itemId: string, commentText: string) => {
+    try {
+      const comment = await addAdminComment(itemId, commentText);
+      setAdminCommentsMap(prev => {
+        const next = new Map(prev);
+        const list = next.get(itemId) ?? [];
+        next.set(itemId, [...list, { id: comment.id, comment_text: comment.comment_text, created_at: comment.created_at }]);
+        return next;
+      });
+      addToast('コメントを追加しました', 'success');
+    } catch {
+      addToast('コメントの追加に失敗しました', 'error');
+    }
+  };
+
+  const handleDeleteAdminComment = async (commentId: string, itemId: string) => {
+    try {
+      await deleteAdminComment(commentId);
+      setAdminCommentsMap(prev => {
+        const next = new Map(prev);
+        next.set(itemId, (next.get(itemId) ?? []).filter(c => c.id !== commentId));
+        return next;
+      });
+    } catch {
+      addToast('コメントの削除に失敗しました', 'error');
+    }
   };
 
   return (
@@ -288,60 +345,94 @@ function ResearchStudioView({ onShowAdmin }: { onShowAdmin?: () => void }) {
       <Header
         searches={searches}
         activeSearchId={activeSearchId}
-        onSelectSearch={setActiveSearchId}
+        onSelectSearch={(id) => { setActiveSearchId(id); setWorkspaceMode('scrape'); }}
         onToggleAdmin={onShowAdmin}
       />
 
       <main className="flex-1 mx-auto w-full max-w-[1600px] px-4 py-4 flex flex-col gap-4">
-        <SearchPanel onSearch={handleSearch} searching={searching} />
-
-        <div className="flex lg:hidden border border-slate-700/50 rounded-lg p-0.5 self-start">
-          <button
-            onClick={() => setMobileTab('data')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors
-              ${mobileTab === 'data' ? 'bg-brand-700 text-white' : 'text-slate-500'}`}
-          >
-            <LayoutList className="h-3.5 w-3.5" /> データ一覧
-          </button>
-          <button
-            onClick={() => setMobileTab('coding')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors
-              ${mobileTab === 'coding' ? 'bg-brand-700 text-white' : 'text-slate-500'}`}
-          >
-            <Tags className="h-3.5 w-3.5" /> コーディング
-          </button>
-        </div>
-
-        <div className="flex-1 flex gap-4 min-h-0">
-          <div className={`lg:w-[70%] flex-1 min-h-[400px] ${mobileTab !== 'data' ? 'hidden lg:flex lg:flex-col' : 'flex flex-col'}`}>
-            <DataList
-              items={itemsWithCodes}
-              codes={codes}
-              activeCodeFilter={activeCodeFilter}
-              onClearCodeFilter={() => setActiveCodeFilter(null)}
-              onSelectItem={setSelectedItemId}
-              onTagItem={setTagModalItemId}
-              onEditMemo={(id) => { setSelectedItemId(id); setMobileTab('coding'); }}
-              selectedItemId={selectedItemId}
-              adminLabels={adminLabelsMap}
-              adminComments={adminCommentsMap}
-            />
-          </div>
-
-          <div className={`lg:w-[30%] min-w-[280px] ${mobileTab !== 'coding' ? 'hidden lg:flex lg:flex-col' : 'flex flex-col'}`}>
-            <CodingPanel
-              codes={codes}
-              items={itemsWithCodes}
-              selectedItem={selectedItem}
-              activeCodeFilter={activeCodeFilter}
-              onFilterByCode={setActiveCodeFilter}
-              onCreateCode={handleCreateCode}
-              onDeleteCode={handleDeleteCode}
-              onToggleCode={handleToggleCode}
-              onSaveMemo={handleSaveMemo}
-            />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex border border-slate-700/60 rounded-lg p-0.5 bg-brand-900/60">
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('scrape')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors
+                ${workspaceMode === 'scrape' ? 'bg-accent-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+            >
+              <LayoutList className="h-3.5 w-3.5" /> データ収集・コード整理
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('scat')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors
+                ${workspaceMode === 'scat' ? 'bg-accent-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+            >
+              <Layers className="h-3.5 w-3.5" /> SCATコーディング（4ステップ）
+            </button>
           </div>
         </div>
+
+        {workspaceMode === 'scat' ? (
+          <Suspense fallback={LazyFallback}>
+            <ScatWorkspace mode="owner" isAdmin={isAdmin} />
+          </Suspense>
+        ) : (
+          <>
+            <SearchPanel onSearch={handleSearch} searching={searching} />
+
+            <div className="flex lg:hidden border border-slate-700/50 rounded-lg p-0.5 self-start">
+              <button
+                onClick={() => setMobileTab('data')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors
+                  ${mobileTab === 'data' ? 'bg-brand-700 text-white' : 'text-slate-500'}`}
+              >
+                <LayoutList className="h-3.5 w-3.5" /> データ一覧
+              </button>
+              <button
+                onClick={() => setMobileTab('coding')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors
+                  ${mobileTab === 'coding' ? 'bg-brand-700 text-white' : 'text-slate-500'}`}
+              >
+                <Tags className="h-3.5 w-3.5" /> コーディング
+              </button>
+            </div>
+
+            <div className="flex-1 flex gap-4 min-h-0">
+              <div className={`lg:w-[70%] flex-1 min-h-[400px] ${mobileTab !== 'data' ? 'hidden lg:flex lg:flex-col' : 'flex flex-col'}`}>
+                <DataList
+                  items={itemsWithCodes}
+                  codes={codes}
+                  activeCodeFilter={activeCodeFilter}
+                  onClearCodeFilter={() => setActiveCodeFilter(null)}
+                  onSelectItem={setSelectedItemId}
+                  onTagItem={setTagModalItemId}
+                  onEditMemo={(id) => { setSelectedItemId(id); setMobileTab('coding'); }}
+                  selectedItemId={selectedItemId}
+                  adminLabels={adminLabelsMap}
+                  adminComments={adminCommentsMap}
+                  isAdmin={isAdmin}
+                  onAddAdminLabel={handleAddAdminLabel}
+                  onDeleteAdminLabel={handleDeleteAdminLabel}
+                  onAddAdminComment={handleAddAdminComment}
+                  onDeleteAdminComment={handleDeleteAdminComment}
+                />
+              </div>
+
+              <div className={`lg:w-[30%] min-w-[280px] ${mobileTab !== 'coding' ? 'hidden lg:flex lg:flex-col' : 'flex flex-col'}`}>
+                <CodingPanel
+                  codes={codes}
+                  items={itemsWithCodes}
+                  selectedItem={selectedItem}
+                  activeCodeFilter={activeCodeFilter}
+                  onFilterByCode={setActiveCodeFilter}
+                  onCreateCode={handleCreateCode}
+                  onDeleteCode={handleDeleteCode}
+                  onToggleCode={handleToggleCode}
+                  onSaveMemo={handleSaveMemo}
+                />
+              </div>
+            </div>
+          </>
+        )}
       </main>
 
       {tagModalItem && (

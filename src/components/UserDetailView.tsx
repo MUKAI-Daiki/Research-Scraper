@@ -1,78 +1,42 @@
 import { useState, useEffect, useCallback } from 'react';
-import { supabase } from '@/lib/supabase';
+import {
+  addAdminComment,
+  addAdminLabel,
+  deleteAdminComment,
+  deleteAdminLabel,
+  fetchAdminSearchItems,
+  fetchAdminUserOverview,
+  fetchAdminUserScatSets,
+} from '@/lib/api';
 import { useToast } from '@/contexts/ToastContext';
 import { safeExternalUrl } from '@/utils/url';
+import NewsAttribution from '@/components/NewsAttribution';
+import ExpandableText from '@/components/ExpandableText';
+import ScatWorkspace from '@/components/ScatWorkspace';
 import {
   ArrowLeft, Search as SearchIcon, FileText, Tags, MessageSquare,
   Calendar, ExternalLink, ChevronDown, ChevronUp, Shield, Plus,
-  Send, Loader2, Trash2,
+  Send, Loader2, Trash2, Layers,
 } from 'lucide-react';
-import type { SourceType } from '@/types';
+import type {
+  AdminComment,
+  AdminLabel,
+  AdminProfile,
+  QualitativeCode,
+  ScrapedItem,
+  Search,
+  UserCodingSummary,
+} from '@/types';
 
-interface Profile {
-  id: string;
-  email: string;
-  display_name: string;
-  avatar_url: string;
-  role: string;
-  created_at: string;
-}
-
-interface UserSearch {
-  id: string;
-  query_and: string[];
-  query_or: string[];
-  query_not: string[];
-  selected_sources: SourceType[];
-  total_results: number;
-  created_at: string;
-}
-
-interface UserItem {
-  id: string;
-  search_id: string;
-  source_type: SourceType;
-  title: string;
-  content: string;
-  url: string;
-  author_name: string;
-  published_at: string | null;
-  created_at: string;
-}
-
-interface UserCode {
-  id: string;
-  name: string;
-  color_hex: string;
-  description: string;
-  created_at: string;
-}
-
-interface UserCoding {
-  id: string;
-  item_id: string;
-  code_id: string;
-  memo: string;
-  code: { name: string; color_hex: string } | null;
-  item: { title: string; content: string } | null;
-}
-
-interface AdminLabel {
-  id: string;
-  item_id: string;
-  label_name: string;
-  color_hex: string;
-}
-
-interface AdminComment {
-  id: string;
-  item_id: string;
-  comment_text: string;
-  created_at: string;
-}
+type UserSearch = Omit<Search, 'user_id'>;
+type UserItem = Omit<ScrapedItem, 'user_id' | 'raw_metadata'> & { raw_metadata?: Record<string, unknown> };
+type UserCode = Omit<QualitativeCode, 'user_id'>;
+type UserCoding = UserCodingSummary;
 
 interface Props {
-  user: Profile;
+  user: AdminProfile;
+  initialTab?: 'searches' | 'scat' | 'codes' | 'codings';
+  initialScatSetId?: string | null;
   onBack: () => void;
 }
 
@@ -81,64 +45,58 @@ const ADMIN_LABEL_COLORS = [
   '#8B5CF6', '#3B82F6', '#06B6D4', '#10B981',
 ];
 
-export default function UserDetailView({ user, onBack }: Props) {
+export default function UserDetailView({ user, initialTab, initialScatSetId, onBack }: Props) {
   const { addToast } = useToast();
   const [searches, setSearches] = useState<UserSearch[]>([]);
   const [codes, setCodes] = useState<UserCode[]>([]);
   const [expandedSearchId, setExpandedSearchId] = useState<string | null>(null);
   const [searchItems, setSearchItems] = useState<Map<string, UserItem[]>>(new Map());
   const [codings, setCodings] = useState<UserCoding[]>([]);
+  const [scatSetCount, setScatSetCount] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'searches' | 'codes' | 'codings'>('searches');
+  const [activeTab, setActiveTab] = useState<'searches' | 'scat' | 'codes' | 'codings'>(
+    initialTab ?? 'searches',
+  );
 
   const [adminLabels, setAdminLabels] = useState<AdminLabel[]>([]);
   const [adminComments, setAdminComments] = useState<AdminComment[]>([]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
-
-    const [searchRes, codeRes, codingRes] = await Promise.all([
-      supabase.from('searches').select('*').eq('user_id', user.id).order('created_at', { ascending: false }),
-      supabase.from('qualitative_codes').select('*').eq('user_id', user.id).order('created_at', { ascending: true }),
-      supabase.from('item_codings')
-        .select('*, code:qualitative_codes(name, color_hex), item:scraped_items(title, content)')
-        .eq('user_id', user.id).order('created_at', { ascending: false }),
-    ]);
-
-    if (searchRes.error) addToast('検索履歴の読み込みに失敗しました', 'error');
-    if (codeRes.error) addToast('コードの読み込みに失敗しました', 'error');
-    if (codingRes.error) addToast('コーディングの読み込みに失敗しました', 'error');
-
-    setSearches(searchRes.data || []);
-    setCodes(codeRes.data || []);
-    setCodings((codingRes.data || []) as unknown as UserCoding[]);
+    try {
+      const [overview, scatSets] = await Promise.all([
+        fetchAdminUserOverview(user.id),
+        fetchAdminUserScatSets(user.id),
+      ]);
+      setSearches(overview.searches);
+      setCodes(overview.codes);
+      setCodings(overview.codings);
+      setScatSetCount(scatSets.length);
+    } catch {
+      addToast('ユーザーデータの読み込みに失敗しました', 'error');
+    }
     setLoading(false);
   }, [user.id, addToast]);
 
   useEffect(() => { loadData(); }, [loadData]);
 
-  const loadAdminFeedback = useCallback(async (itemIds: string[]) => {
-    if (itemIds.length === 0) { setAdminLabels([]); setAdminComments([]); return; }
-    const [labelsRes, commentsRes] = await Promise.all([
-      supabase.from('admin_labels').select('*').in('item_id', itemIds),
-      supabase.from('admin_comments').select('*').in('item_id', itemIds).order('created_at', { ascending: true }),
-    ]);
-    setAdminLabels((labelsRes.data || []) as AdminLabel[]);
-    setAdminComments((commentsRes.data || []) as AdminComment[]);
-  }, []);
-
   const loadSearchItems = useCallback(async (searchId: string) => {
     if (searchItems.has(searchId)) return;
-    const { data, error } = await supabase
-      .from('scraped_items').select('*').eq('search_id', searchId)
-      .order('created_at', { ascending: true });
-    if (error) { addToast('データの読み込みに失敗しました', 'error'); return; }
-    const items = data || [];
-    setSearchItems(prev => new Map(prev).set(searchId, items));
-    if (items.length > 0) {
-      loadAdminFeedback(items.map(i => i.id));
+    try {
+      const res = await fetchAdminSearchItems(user.id, searchId);
+      setSearchItems(prev => new Map(prev).set(searchId, res.items));
+      setAdminLabels(prev => {
+        const ids = new Set(prev.map(l => l.id));
+        return [...prev, ...res.adminLabels.filter(l => !ids.has(l.id))];
+      });
+      setAdminComments(prev => {
+        const ids = new Set(prev.map(c => c.id));
+        return [...prev, ...res.adminComments.filter(c => !ids.has(c.id))];
+      });
+    } catch {
+      addToast('データの読み込みに失敗しました', 'error');
     }
-  }, [searchItems, addToast, loadAdminFeedback]);
+  }, [searchItems, user.id, addToast]);
 
   const toggleSearch = (searchId: string) => {
     if (expandedSearchId === searchId) {
@@ -150,37 +108,48 @@ export default function UserDetailView({ user, onBack }: Props) {
   };
 
   const handleAddLabel = async (itemId: string, labelName: string, colorHex: string) => {
-    const { error } = await supabase.from('admin_labels').insert({ item_id: itemId, label_name: labelName, color_hex: colorHex });
-    if (error) { addToast('ラベルの追加に失敗しました', 'error'); return; }
-    const allItemIds = Array.from(searchItems.values()).flat().map(i => i.id);
-    await loadAdminFeedback(allItemIds);
-    addToast('ラベルを追加しました', 'success');
+    try {
+      const label = await addAdminLabel(itemId, labelName, colorHex);
+      setAdminLabels(prev => [...prev, label]);
+      addToast('ラベルを追加しました', 'success');
+    } catch {
+      addToast('ラベルの追加に失敗しました', 'error');
+    }
   };
 
   const handleDeleteLabel = async (labelId: string) => {
-    const { error } = await supabase.from('admin_labels').delete().eq('id', labelId);
-    if (error) { addToast('ラベルの削除に失敗しました', 'error'); return; }
-    setAdminLabels(prev => prev.filter(l => l.id !== labelId));
+    try {
+      await deleteAdminLabel(labelId);
+      setAdminLabels(prev => prev.filter(l => l.id !== labelId));
+    } catch {
+      addToast('ラベルの削除に失敗しました', 'error');
+    }
   };
 
   const handleAddComment = async (itemId: string, text: string) => {
-    const { error } = await supabase.from('admin_comments').insert({ item_id: itemId, comment_text: text });
-    if (error) { addToast('コメントの追加に失敗しました', 'error'); return; }
-    const allItemIds = Array.from(searchItems.values()).flat().map(i => i.id);
-    await loadAdminFeedback(allItemIds);
-    addToast('コメントを追加しました', 'success');
+    try {
+      const comment = await addAdminComment(itemId, text);
+      setAdminComments(prev => [...prev, comment]);
+      addToast('コメントを追加しました', 'success');
+    } catch {
+      addToast('コメントの追加に失敗しました', 'error');
+    }
   };
 
   const handleDeleteComment = async (commentId: string) => {
-    const { error } = await supabase.from('admin_comments').delete().eq('id', commentId);
-    if (error) { addToast('コメントの削除に失敗しました', 'error'); return; }
-    setAdminComments(prev => prev.filter(c => c.id !== commentId));
+    try {
+      await deleteAdminComment(commentId);
+      setAdminComments(prev => prev.filter(c => c.id !== commentId));
+    } catch {
+      addToast('コメントの削除に失敗しました', 'error');
+    }
   };
 
   const tabs = [
     { key: 'searches' as const, label: '検索履歴', icon: SearchIcon, count: searches.length },
+    { key: 'scat' as const, label: 'SCATコーディング', icon: Layers, count: scatSetCount },
     { key: 'codes' as const, label: 'コード', icon: Tags, count: codes.length },
-    { key: 'codings' as const, label: 'コーディング', icon: MessageSquare, count: codings.length },
+    { key: 'codings' as const, label: '旧コーディング', icon: MessageSquare, count: codings.length },
   ];
 
   return (
@@ -256,6 +225,15 @@ export default function UserDetailView({ user, onBack }: Props) {
                 onDeleteComment={handleDeleteComment}
               />
             )}
+            {activeTab === 'scat' && (
+              <ScatWorkspace
+                mode="admin-review"
+                targetUserId={user.id}
+                targetUserName={user.display_name || user.email}
+                isAdmin={true}
+                initialSetId={initialScatSetId}
+              />
+            )}
             {activeTab === 'codes' && <CodesTab codes={codes} />}
             {activeTab === 'codings' && <CodingsTab codings={codings} />}
           </>
@@ -315,7 +293,9 @@ function SearchesTab({
                 ) : items.length === 0 ? (
                   <p className="text-xs text-slate-500 text-center py-2">データなし</p>
                 ) : (
-                  items.map(item => {
+                  <>
+                    <NewsAttribution items={items.map(i => ({ raw_metadata: i.raw_metadata ?? {} }))} />
+                    {items.map(item => {
                     const itemLabels = adminLabels.filter(l => l.item_id === item.id);
                     const itemComments = adminComments.filter(c => c.item_id === item.id);
                     return (
@@ -330,7 +310,8 @@ function SearchesTab({
                         onDeleteComment={onDeleteComment}
                       />
                     );
-                  })
+                    })}
+                  </>
                 )}
               </div>
             )}
@@ -381,8 +362,14 @@ function ItemCard({ item, labels, comments, onAddLabel, onDeleteLabel, onAddComm
       <div className="flex items-start gap-2 min-w-0">
         <SourceBadge type={item.source_type} />
         <div className="flex-1 min-w-0">
-          <p className="text-xs text-white break-words">{item.title || item.content.slice(0, 80)}</p>
-          <p className="text-[11px] text-slate-500 line-clamp-2 mt-0.5 break-words whitespace-pre-wrap">{item.content.slice(0, 200)}</p>
+          <p className="text-xs text-white break-words font-medium">{item.title || item.author_name || '（無題）'}</p>
+          <div className="mt-1">
+            <ExpandableText
+              text={item.content}
+              clampLines={2}
+              className="text-[11px] text-slate-400 leading-relaxed"
+            />
+          </div>
         </div>
         {safe && (
           <a href={safe} target="_blank" rel="noopener noreferrer" className="text-slate-500 hover:text-accent-400 shrink-0">
@@ -501,11 +488,16 @@ function CodingsTab({ codings }: { codings: UserCoding[] }) {
             </span>
           )}
           <div className="flex-1 min-w-0">
-            <p className="text-xs text-slate-300 truncate">{c.item?.title || c.item?.content?.slice(0, 80) || '(item)'}</p>
+            <p className="text-xs text-slate-300 truncate">{c.item?.title || '(item)'}</p>
+            {c.item?.content && (
+              <div className="mt-0.5">
+                <ExpandableText text={c.item.content} clampLines={2} className="text-[11px] text-slate-400" />
+              </div>
+            )}
             {c.memo && (
               <p className="text-xs text-slate-500 mt-1 flex items-start gap-1">
                 <FileText className="h-3 w-3 shrink-0 mt-0.5" />
-                <span className="line-clamp-2 break-words">{c.memo}</span>
+                <span className="whitespace-pre-wrap break-words">{c.memo}</span>
               </p>
             )}
           </div>

@@ -28,8 +28,8 @@ export default function Header({ searches, activeSearchId, onSelectSearch, admin
 
   const activeSearch = searches.find(s => s.id === activeSearchId);
 
-  const avatarUrl = user?.user_metadata?.avatar_url;
-  const displayName = user?.user_metadata?.full_name || user?.email || '';
+  const avatarUrl = user?.avatar_url;
+  const displayName = user?.display_name || user?.email || '';
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-700/50 bg-brand-950/95 backdrop-blur-sm">

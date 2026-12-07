@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { Plus, Palette, Tag, Trash2, Save, Loader2 } from 'lucide-react';
 import type { QualitativeCode, ScrapedItemWithCodes, ItemCoding } from '@/types';
+import ExpandableText from '@/components/ExpandableText';
 
 interface CodingPanelProps {
   codes: QualitativeCode[];
@@ -157,6 +158,14 @@ function SelectedItemDetail({ item, codes, onToggleCode, onSaveMemo }: {
         <Tag className="h-3.5 w-3.5 text-accent-400" />
         選択中: {item.title || item.author_name || '無題'}
       </h3>
+
+      <div className="mb-3 p-2 rounded-lg bg-brand-800/40 border border-slate-700/40 max-h-40 overflow-y-auto">
+        <ExpandableText
+          text={item.content}
+          clampLines={4}
+          className="text-[11px] text-slate-300 leading-relaxed"
+        />
+      </div>
 
       <div className="mb-3">
         <p className="text-[11px] text-slate-500 mb-1.5">コード付与</p>

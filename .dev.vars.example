@@ -1,0 +1,8 @@
+# ローカル開発用の環境変数（コピーして .dev.vars を作成してください）
+APP_ORIGIN=http://localhost:5173
+GOOGLE_CLIENT_ID=your-google-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-google-client-secret
+X_BEARER_TOKEN=your-x-bearer-token
+NEWS_API_KEY=your-gnews-api-key
+ADMIN_EMAILS=d-mukai@nua.ac.jp
+# GEMINI_API_KEY=your-gemini-api-key

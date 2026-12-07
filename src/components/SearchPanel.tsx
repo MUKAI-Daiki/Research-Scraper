@@ -1,6 +1,7 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useState, useEffect, useMemo, type KeyboardEvent } from 'react';
 import { ChevronDown, ChevronUp, Search, X, Loader2, AlertTriangle } from 'lucide-react';
 import type { SourceType, SearchQuery } from '@/types';
+import { useAuth } from '@/contexts/AuthContext';
 
 interface SearchPanelProps {
   onSearch: (query: SearchQuery) => Promise<void>;
@@ -9,21 +10,33 @@ interface SearchPanelProps {
 
 const SOURCE_OPTIONS: { key: SourceType; label: string; color: string }[] = [
   { key: 'twitter', label: 'X (Twitter) ポスト', color: 'bg-sky-500' },
-  { key: 'news', label: 'ネットニュース', color: 'bg-emerald-500' },
-  { key: 'blog', label: 'ブログ記事', color: 'bg-amber-500' },
-  { key: 'web', label: '一般Web / Threads', color: 'bg-slate-500' },
+  { key: 'news', label: 'ニュース記事', color: 'bg-emerald-500' },
 ];
 
-const LIMIT_OPTIONS = [10, 25, 50, 100, 200];
-
 export default function SearchPanel({ onSearch, searching }: SearchPanelProps) {
+  const { limits, isAdmin } = useAuth();
+  const options = useMemo(
+    () => limits?.options ?? [10, 20, 40, 60, 100],
+    [limits?.options],
+  );
+  const maxPerSearch = limits?.max_per_search ?? 100;
+  const dailyLimit = limits?.daily_limit ?? (isAdmin ? 500 : 100);
+  const dailyUsed = limits?.daily_used ?? 0;
+  const remainingToday = Math.max(dailyLimit - dailyUsed, 0);
+
   const [collapsed, setCollapsed] = useState(false);
   const [andTags, setAndTags] = useState<string[]>([]);
   const [andInput, setAndInput] = useState('');
   const [orInput, setOrInput] = useState('');
   const [notInput, setNotInput] = useState('');
   const [sources, setSources] = useState<SourceType[]>([]);
-  const [limit, setLimit] = useState(50);
+  const [limit, setLimit] = useState(options[0]);
+
+  useEffect(() => {
+    if (!options.includes(limit)) {
+      setLimit(options[0]);
+    }
+  }, [options, limit]);
 
   const handleAndKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if ((e.key === 'Enter' || e.key === ',') && andInput.trim()) {
@@ -59,7 +72,7 @@ export default function SearchPanel({ onSearch, searching }: SearchPanelProps) {
     });
   };
 
-  const hasQuery = andTags.length > 0 || orInput.trim() || orInput.trim();
+  const hasQuery = andTags.length > 0 || orInput.trim();
 
   return (
     <div className="card border border-slate-700/50">
@@ -153,7 +166,7 @@ export default function SearchPanel({ onSearch, searching }: SearchPanelProps) {
                 onChange={e => setLimit(Number(e.target.value))}
                 className="input-field w-24 pr-8 appearance-none cursor-pointer"
               >
-                {LIMIT_OPTIONS.map(n => (
+                {options.map(n => (
                   <option key={n} value={n}>{n}件</option>
                 ))}
               </select>
@@ -174,7 +187,10 @@ export default function SearchPanel({ onSearch, searching }: SearchPanelProps) {
 
           <div className="flex items-start gap-1.5 text-xs text-slate-500">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-            <span>実行するとAPI呼び出しが発生します。取得件数に応じてコストが変動する場合があります。</span>
+            <span>
+              実行するとAPI呼び出しが発生します。取得できる件数は1回あたり最大{maxPerSearch}件（Xは最大100件）、
+              1日あたり最大{dailyLimit}件（本日の残り{remainingToday}件）です。本文は全文保存され、一覧上ではクリックで全文表示できます。
+            </span>
           </div>
         </div>
       )}

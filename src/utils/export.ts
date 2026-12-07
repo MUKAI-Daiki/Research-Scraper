@@ -1,4 +1,4 @@
-import type { ScrapedItemWithCodes, QualitativeCode } from '@/types';
+import type { ScrapedItemWithCodes, QualitativeCode, ScatSet, ScatSegment } from '@/types';
 
 function sanitizeCell(value: string): string {
   const dangerousChars = ['=', '+', '-', '@'];
@@ -17,7 +17,7 @@ function escapeCSV(value: string): string {
   return sanitized;
 }
 
-export function exportCSV(items: ScrapedItemWithCodes[], codes: QualitativeCode[]) {
+export function exportCSV(items: ScrapedItemWithCodes[]) {
   const header = ['タイトル', 'ソース種別', '投稿者', '本文', 'URL', '公開日', '付与タグ', 'メモ', '収集日'];
   const rows = items.map(item => {
     const tagNames = item.codings.map(c => c.code.name).join('; ');
@@ -55,6 +55,43 @@ export function exportJSON(items: ScrapedItemWithCodes[], codes: QualitativeCode
   };
   const json = JSON.stringify(data, null, 2);
   downloadFile(json, 'research-data.json', 'application/json;charset=utf-8');
+}
+
+export function exportScatCSV(set: ScatSet, segments: ScatSegment[]) {
+  const header = [
+    '番号',
+    'ラベル',
+    'タイトル / 投稿者',
+    'テクスト',
+    '〈1〉注目すべき語句',
+    '〈2〉語句の言いかえ',
+    '〈3〉テクスト外の概念',
+    '〈4〉テーマ・構成概念',
+    '疑問・課題',
+    'URL',
+  ];
+
+  const rows = segments.map((seg, idx) =>
+    [
+      String(idx + 1),
+      seg.source_label,
+      seg.source_title || seg.source_author,
+      seg.text_content,
+      seg.step1_notable_words,
+      seg.step2_paraphrase,
+      seg.step3_external_concept,
+      seg.step4_theme,
+      seg.questions_issues,
+      seg.source_url,
+    ]
+      .map(escapeCSV)
+      .join(','),
+  );
+
+  const bom = '\uFEFF';
+  const csv = bom + [header.join(','), ...rows].join('\r\n');
+  const safeName = (set.title || 'scat-analysis').replace(/[\\/:*?"<>|]/g, '_');
+  downloadFile(csv, `${safeName}.csv`, 'text/csv;charset=utf-8');
 }
 
 function downloadFile(content: string, filename: string, mimeType: string) {

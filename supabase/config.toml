@@ -1,2 +1,7 @@
 [functions.search-proxy]
 verify_jwt = true
+
+# 定期実行（pg_cron 等）から呼び出すため JWT 検証は無効化し、
+# 関数内で共有シークレット（x-cron-secret ヘッダ）を検証する。
+[functions.x-compliance-sync]
+verify_jwt = false

@@ -3,7 +3,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useState } from 'react';
 
 export default function LoginScreen() {
-  const { signInWithGoogle } = useAuth();
+  const { signInWithGoogle, authError } = useAuth();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -59,7 +59,11 @@ export default function LoginScreen() {
           Googleアカウントでサインイン
         </button>
 
-        {error && <p className="text-xs text-red-400">{error}</p>}
+        <p className="text-[11px] text-slate-400">
+          @nua.ac.jp のGoogleアカウントでのみ利用できます
+        </p>
+
+        {(error || authError) && <p className="text-xs text-red-400">{error || authError}</p>}
 
         <p className="text-[11px] text-slate-500">
           サインインすることで、

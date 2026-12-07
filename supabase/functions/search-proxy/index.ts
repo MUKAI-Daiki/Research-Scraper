@@ -1,19 +1,58 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+/**
+ * search-proxy
+ *
+ * 学生の検索リクエストを受け、X API v2 とニュース記事検索 API を呼び出して
+ * 共通フォーマットで返す。
+ *   - ログイン必須（401）／ @nua.ac.jp のみ（403）／ロール別の取得件数上限（429）
+ *   - 対象ソースは X（twitter）とニュース（news）のみ
+ *
+ * ニュース記事検索 API は環境変数 NEWS_PROVIDER で切り替える。
+ *   - "gnews"    : GNews API（https://gnews.io）
+ *   - "newsdata" : NewsData.io（https://newsdata.io）※画面に帰属表示が必要
+ */
 
-const MAX_LIMIT = 200;
 const DEFAULT_LIMIT = 10;
 const X_MAX_RESULTS = 100;
 const X_MIN_RESULTS = 10;
 
+/** 本システムで検索できるソース */
+const SUPPORTED_SOURCES = ["twitter", "news"] as const;
+type SupportedSource = typeof SUPPORTED_SOURCES[number];
+
+// ログインを許可するメールアドレス（@nua.ac.jp のみ。サブドメインは不可）
+const ALLOWED_EMAIL_PATTERN = /^[^@\s]+@nua\.ac\.jp$/i;
+
+type UserRole = "admin" | "user";
+
+interface RoleLimits {
+  /** 1 回の検索で取得できる最大件数 */
+  maxPerSearch: number;
+  /** 1 日（日本時間）に取得できる最大件数 */
+  dailyItemLimit: number;
+}
+
+/**
+ * ロール別の取得件数上限。
+ *   学生（user）          : 1 回 20 件・1 日 100 件
+ *   教員・管理者（admin） : 1 回 40 件・1 日 500 件
+ * 環境変数で上書きできる。
+ */
+function getRoleLimits(role: UserRole): RoleLimits {
+  return role === "admin"
+    ? {
+        maxPerSearch: envInt("TEACHER_MAX_PER_SEARCH", 40),
+        dailyItemLimit: envInt("TEACHER_DAILY_ITEM_LIMIT", 500),
+      }
+    : {
+        maxPerSearch: envInt("STUDENT_MAX_PER_SEARCH", 20),
+        dailyItemLimit: envInt("STUDENT_DAILY_ITEM_LIMIT", 100),
+      };
+}
+
 interface SearchResult {
-  source_type: string;
+  source_type: SupportedSource;
   title: string;
   content: string;
   url: string;
@@ -22,16 +61,58 @@ interface SearchResult {
   raw_metadata: Record<string, unknown>;
 }
 
-function clampLimit(value: unknown): number {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return DEFAULT_LIMIT;
-  return Math.min(Math.max(Math.trunc(n), 1), MAX_LIMIT);
+/** 利用者に表示してよい内容のエラー（検索条件の不備など） */
+class UserFacingError extends Error {}
+
+function envInt(name: string, fallback: number): number {
+  const n = Number(Deno.env.get(name));
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : fallback;
 }
 
-function respond(body: unknown, status = 200): Response {
+/** 未設定なら既定値、空文字が設定されていれば「指定なし」を返す */
+function envOptional(name: string, fallback: string): string {
+  const v = Deno.env.get(name);
+  return v === undefined ? fallback : v.trim();
+}
+
+/**
+ * CORS ヘッダを生成する。
+ * ALLOWED_ORIGINS（カンマ区切り）が設定されている場合は、その一覧に含まれる
+ * Origin のみを許可する。未設定時は "*"（未ログインの呼び出しは 401 で拒否される）。
+ */
+function buildCorsHeaders(req: Request): Record<string, string> {
+  const allowed = (Deno.env.get("ALLOWED_ORIGINS") ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const origin = req.headers.get("Origin") ?? "";
+  const allowOrigin = allowed.length === 0
+    ? "*"
+    : (allowed.includes(origin) ? origin : allowed[0]);
+
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Authorization, X-Client-Info, Apikey",
+    "Vary": "Origin",
+  };
+}
+
+function clampLimit(value: unknown, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return Math.min(DEFAULT_LIMIT, max);
+  return Math.min(Math.max(Math.trunc(n), 1), max);
+}
+
+function respond(
+  body: unknown,
+  status: number,
+  cors: Record<string, string>,
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
+    headers: { ...cors, "Content-Type": "application/json" },
   });
 }
 
@@ -131,217 +212,245 @@ async function searchTwitter(
 }
 
 // ──────────────────────────────────────────────
-// Gemini with Google Search Grounding
+// ニュース記事検索 API（GNews / NewsData.io）
+//
+// 旧実装の Gemini API（Grounding with Google Search）は、検索結果の保存・分析・
+// リンク収集を禁じる同 API の追加利用規約に適合しないため廃止した
+// （システム設計書 5.2 / 7.3 参照）。
+// API キーはサーバー側から HTTPS で送信し、URL はログに出力しない。
 // ──────────────────────────────────────────────
 
-const NEWS_DOMAINS = [
-  "news",
-  "nikkei",
-  "nhk",
-  "asahi",
-  "mainichi",
-  "yomiuri",
-  "sankei",
-  "reuters",
-  "bbc",
-  "cnn",
-  "itmedia",
-  "impress",
-  "gigazine",
-  "techcrunch",
-  "wired",
-  "gizmodo",
-  "engadget",
-  "zdnet",
-  "cnet",
-  "nytimes",
-  "theguardian",
-  "jiji",
-  "kyodo",
-  "afpbb",
-  "bloomberg",
-];
+type NewsProvider = "gnews" | "newsdata";
 
-const BLOG_DOMAINS = [
-  "note.com",
-  "hatena",
-  "medium.com",
-  "qiita.com",
-  "zenn.dev",
-  "dev.to",
-  "wordpress",
-  "blogspot",
-  "ameblo",
-  "livedoor",
-  "substack",
-  "tumblr",
-];
+const NEWS_QUERY_MAX_LENGTH: Record<NewsProvider, number> = {
+  gnews: 200,
+  newsdata: 512,
+};
 
-function classifySourceType(
-  url: string,
-  selectedSources: string[],
-): string {
-  try {
-    const hostname = new URL(url).hostname.toLowerCase();
-    if (NEWS_DOMAINS.some((d) => hostname.includes(d))) return "news";
-    if (BLOG_DOMAINS.some((d) => hostname.includes(d))) return "blog";
-  } catch {
-    // invalid URL, fall through
-  }
-  if (selectedSources.length === 1) return selectedSources[0];
-  return "web";
+interface NormalizedArticle {
+  provider: NewsProvider;
+  articleId: string;
+  title: string;
+  description: string;
+  content: string;
+  url: string;
+  publishedAt: string | null;
+  sourceName: string;
+  sourceUrl: string;
+  language: string;
+  creators: string[];
 }
 
-function buildGeminiPrompt(
+function cleanText(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+/** キーワードをダブルクォートで囲む（日本語・記号を含む語を安全に扱うため） */
+function quoteTerm(term: string): string {
+  const cleaned = term.replace(/["()]/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned ? `"${cleaned}"` : "";
+}
+
+function buildNewsQuery(
   queryAnd: string[],
   queryOr: string[],
   queryNot: string[],
-  sourceTypes: string[],
-  limit: number,
 ): string {
-  const lines: string[] = [];
+  const andTerms = queryAnd.map(quoteTerm).filter(Boolean);
+  const orTerms = queryOr.map(quoteTerm).filter(Boolean);
+  const notTerms = queryNot.map(quoteTerm).filter(Boolean);
 
-  lines.push(
-    "以下の検索条件に合致する最新のWebコンテンツを検索し、見つかった各情報源の内容を詳しく説明してください。",
-  );
-  lines.push("");
-  lines.push("【検索条件】");
-  if (queryAnd.length > 0) {
-    lines.push(`必須キーワード（すべて含む）: ${queryAnd.join("、")}`);
+  const parts: string[] = [];
+  if (andTerms.length > 0) parts.push(andTerms.join(" AND "));
+  if (orTerms.length > 0) {
+    parts.push(orTerms.length === 1 ? orTerms[0] : `(${orTerms.join(" OR ")})`);
   }
-  if (queryOr.length > 0) {
-    lines.push(`関連キーワード（いずれか含む）: ${queryOr.join("、")}`);
-  }
-  if (queryNot.length > 0) {
-    lines.push(`除外キーワード: ${queryNot.join("、")}`);
-  }
+  let q = parts.join(" AND ");
+  if (!q) return "";
+  for (const t of notTerms) q += ` NOT ${t}`;
+  return q;
+}
 
-  const labels: Record<string, string> = {
-    news: "ニュース記事",
-    blog: "ブログ記事",
-    web: "一般Webページ",
+/** NewsData.io の "YYYY-MM-DD HH:MM:SS"（UTC）を ISO 8601 に変換 */
+function toIsoDate(value: unknown, timezone?: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  let s = value.trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)) {
+    const tz = typeof timezone === "string" ? timezone.toUpperCase() : "UTC";
+    if (tz !== "UTC") return null;
+    s = `${s.replace(" ", "T")}Z`;
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function toSearchResult(a: NormalizedArticle): SearchResult {
+  // 無料プランでは本文が省略・定型文になる場合があるため、要約を優先して使う
+  const body = /ONLY AVAILABLE IN/i.test(a.content) ? "" : a.content;
+  const content = [a.description, body && body !== a.description ? body : ""]
+    .filter(Boolean)
+    .join("\n\n");
+
+  return {
+    source_type: "news",
+    title: a.title,
+    content: content || a.title,
+    url: a.url,
+    author_name: a.sourceName,
+    published_at: a.publishedAt,
+    raw_metadata: {
+      provider: a.provider,
+      article_id: a.articleId,
+      source_name: a.sourceName,
+      source_url: a.sourceUrl,
+      language: a.language,
+      ...(a.creators.length > 0 ? { creators: a.creators } : {}),
+    },
   };
-  const typeStr = sourceTypes.map((t) => labels[t] ?? t).join("、");
-  lines.push(`対象ソース: ${typeStr}`);
-  lines.push("");
-  lines.push(
-    `できるだけ多くの異なる情報源（${Math.min(limit, 20)}件程度）から情報を集めてください。`,
-  );
-  lines.push(
-    "各ソースについて、内容を100〜200文字程度で詳しく要約してください。",
-  );
-  lines.push("日本語の情報源を優先しつつ、英語の情報も含めてください。");
-
-  return lines.join("\n");
 }
 
-interface GroundingChunk {
-  web?: { uri: string; title: string };
+interface NewsSearchOptions {
+  apiKey: string;
+  query: string;
+  language: string;
+  country: string;
+  pageSize: number;
+  maxPages: number;
+  limit: number;
 }
 
-interface GroundingSupport {
-  segment: { startIndex?: number; endIndex?: number; text?: string };
-  groundingChunkIndices?: number[];
-  confidenceScores?: number[];
+async function searchGNews(o: NewsSearchOptions): Promise<NormalizedArticle[]> {
+  const out: NormalizedArticle[] = [];
+  for (let page = 1; page <= o.maxPages && out.length < o.limit; page++) {
+    const url = new URL("https://gnews.io/api/v4/search");
+    url.searchParams.set("q", o.query);
+    if (o.language) url.searchParams.set("lang", o.language);
+    if (o.country) url.searchParams.set("country", o.country);
+    url.searchParams.set("max", String(o.pageSize));
+    url.searchParams.set("sortby", "publishedAt");
+    if (page > 1) url.searchParams.set("page", String(page));
+    url.searchParams.set("apikey", o.apiKey);
+
+    const res = await fetch(url.toString());
+    if (!res.ok) {
+      console.error(`GNews API error ${res.status} (page ${page}):`, await res.text());
+      // 2 ページ目以降の失敗（プランがページングに非対応など）は、取得済みの結果を返す
+      if (page > 1) break;
+      throw new Error(`GNews API returned ${res.status}`);
+    }
+    const json = await res.json();
+    const articles: Record<string, unknown>[] = Array.isArray(json.articles) ? json.articles : [];
+
+    for (const a of articles) {
+      const source = (a.source ?? {}) as Record<string, unknown>;
+      out.push({
+        provider: "gnews",
+        articleId: cleanText(a.id),
+        title: cleanText(a.title),
+        description: cleanText(a.description),
+        content: cleanText(a.content),
+        url: cleanText(a.url),
+        publishedAt: toIsoDate(a.publishedAt),
+        sourceName: cleanText(source.name),
+        sourceUrl: cleanText(source.url),
+        language: cleanText(a.lang),
+        creators: [],
+      });
+    }
+    if (articles.length < o.pageSize) break;
+  }
+  return out;
 }
 
-async function searchWeb(
+async function searchNewsData(o: NewsSearchOptions): Promise<NormalizedArticle[]> {
+  const out: NormalizedArticle[] = [];
+  let nextPage: string | null = null;
+  for (let i = 0; i < o.maxPages && out.length < o.limit; i++) {
+    const url = new URL("https://newsdata.io/api/1/latest");
+    url.searchParams.set("q", o.query);
+    if (o.language) url.searchParams.set("language", o.language);
+    if (o.country) url.searchParams.set("country", o.country);
+    url.searchParams.set("size", String(o.pageSize));
+    if (nextPage) url.searchParams.set("page", nextPage);
+    url.searchParams.set("apikey", o.apiKey);
+
+    const res = await fetch(url.toString());
+    const json = await res.json().catch(() => null);
+    if (!res.ok || json?.status !== "success") {
+      console.error(`NewsData.io API error ${res.status} (page ${i + 1}):`, JSON.stringify(json));
+      if (i > 0) break;
+      throw new Error(`NewsData.io API returned ${res.status}`);
+    }
+
+    const articles: Record<string, unknown>[] = Array.isArray(json.results) ? json.results : [];
+    for (const a of articles) {
+      out.push({
+        provider: "newsdata",
+        articleId: cleanText(a.article_id),
+        title: cleanText(a.title),
+        description: cleanText(a.description),
+        content: cleanText(a.content),
+        url: cleanText(a.link),
+        publishedAt: toIsoDate(a.pubDate, a.pubDateTZ),
+        sourceName: cleanText(a.source_name) || cleanText(a.source_id),
+        sourceUrl: cleanText(a.source_url),
+        language: cleanText(a.language),
+        creators: Array.isArray(a.creator)
+          ? a.creator.filter((c): c is string => typeof c === "string")
+          : [],
+      });
+    }
+    nextPage = typeof json.nextPage === "string" && json.nextPage ? json.nextPage : null;
+    if (!nextPage) break;
+  }
+  return out;
+}
+
+async function searchNews(
   queryAnd: string[],
   queryOr: string[],
   queryNot: string[],
-  sourceTypes: string[],
   limit: number,
 ): Promise<SearchResult[]> {
-  const apiKey = Deno.env.get("GEMINI_API_KEY");
-  if (!apiKey) throw new Error("GEMINI_API_KEY is not configured");
+  const provider = (Deno.env.get("NEWS_PROVIDER") ?? "gnews").trim().toLowerCase();
+  if (provider !== "gnews" && provider !== "newsdata") {
+    throw new Error(`Unsupported NEWS_PROVIDER: ${provider}`);
+  }
+  const apiKey = Deno.env.get("NEWS_API_KEY");
+  if (!apiKey) throw new Error("NEWS_API_KEY is not configured");
 
-  const prompt = buildGeminiPrompt(
-    queryAnd,
-    queryOr,
-    queryNot,
-    sourceTypes,
+  const query = buildNewsQuery(queryAnd, queryOr, queryNot);
+  if (!query) return [];
+  const maxLength = NEWS_QUERY_MAX_LENGTH[provider];
+  if (query.length > maxLength) {
+    throw new UserFacingError(
+      `ニュース検索の条件が長すぎます（キーワード全体で約${maxLength}文字以内にしてください）`,
+    );
+  }
+
+  const options: NewsSearchOptions = {
+    apiKey,
+    query,
+    language: envOptional("NEWS_LANGUAGE", "ja"),
+    country: envOptional("NEWS_COUNTRY", "jp"),
+    pageSize: envInt("NEWS_PAGE_SIZE", 10),
+    // 教員の 1 回 40 件（ニュース 24 件）を賄えるよう既定 3 ページ。1 ページ = 1 リクエスト
+    maxPages: envInt("NEWS_MAX_PAGES", 3),
     limit,
-  );
+  };
 
-  const url =
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
+  const articles = provider === "gnews"
+    ? await searchGNews(options)
+    : await searchNewsData(options);
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      tools: [{ google_search: {} }],
-    }),
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    console.error(`Gemini API error ${res.status}:`, text);
-    throw new Error(`Gemini API returned ${res.status}`);
-  }
-
-  const json = await res.json();
-  const candidate = json.candidates?.[0];
-  if (!candidate) return [];
-
-  const modelText = candidate.content?.parts
-    ?.map((p: { text?: string }) => p.text ?? "")
-    .join("") ?? "";
-
-  const grounding = candidate.groundingMetadata;
-  if (!grounding?.groundingChunks?.length) {
-    return modelText
-      ? [{
-          source_type: sourceTypes[0] ?? "web",
-          title: "検索結果",
-          content: modelText.slice(0, 500),
-          url: "",
-          author_name: "",
-          published_at: null,
-          raw_metadata: { source: "gemini_no_grounding" },
-        }]
-      : [];
-  }
-
-  const chunks: GroundingChunk[] = grounding.groundingChunks;
-  const supports: GroundingSupport[] = grounding.groundingSupports ?? [];
-
-  const chunkContentMap = new Map<number, string[]>();
-  for (const sup of supports) {
-    if (!sup.segment?.text || !sup.groundingChunkIndices?.length) continue;
-    for (const idx of sup.groundingChunkIndices) {
-      if (!chunkContentMap.has(idx)) chunkContentMap.set(idx, []);
-      chunkContentMap.get(idx)!.push(sup.segment.text);
-    }
-  }
-
+  const seen = new Set<string>();
   const results: SearchResult[] = [];
-  const seenUrls = new Set<string>();
-
-  for (let i = 0; i < chunks.length && results.length < limit; i++) {
-    const chunk = chunks[i];
-    if (!chunk.web?.uri) continue;
-
-    const uri = chunk.web.uri;
-    if (seenUrls.has(uri)) continue;
-    seenUrls.add(uri);
-
-    const contentSegments = chunkContentMap.get(i);
-    const content = contentSegments?.join(" ") ?? "";
-    if (!content && !chunk.web.title) continue;
-
-    results.push({
-      source_type: classifySourceType(uri, sourceTypes),
-      title: chunk.web.title ?? "",
-      content,
-      url: uri,
-      author_name: "",
-      published_at: null,
-      raw_metadata: { source: "gemini_grounding" },
-    });
+  for (const a of articles) {
+    if (!a.url || seen.has(a.url)) continue;
+    seen.add(a.url);
+    results.push(toSearchResult(a));
+    if (results.length >= limit) break;
   }
-
   return results;
 }
 
@@ -349,33 +458,65 @@ async function searchWeb(
 // Main handler
 // ──────────────────────────────────────────────
 
-async function resolveUserId(req: Request): Promise<string | null> {
-  const authHeader = req.headers.get("Authorization");
-  if (!authHeader) return null;
+interface AuthenticatedUser {
+  id: string;
+  email: string;
+}
+
+interface QuotaResult {
+  allowed: boolean;
+  event_id?: string;
+  granted: number;
+  daily_used: number;
+  daily_limit: number;
+}
+
+async function resolveRole(admin: SupabaseClient, userId: string): Promise<UserRole> {
+  const { data, error } = await admin
+    .from("profiles")
+    .select("role")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  return data?.role === "admin" ? "admin" : "user";
+}
+
+function createAdminClient(): SupabaseClient {
+  return createClient(
+    Deno.env.get("SUPABASE_URL")!,
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    { auth: { persistSession: false, autoRefreshToken: false } },
+  );
+}
+
+/**
+ * Authorization ヘッダのアクセストークンを検証し、ログインユーザーを返す。
+ * anon キー（ログインしていない状態の JWT）や無効なトークンの場合は null。
+ */
+async function resolveUser(
+  admin: SupabaseClient,
+  req: Request,
+): Promise<AuthenticatedUser | null> {
+  const authHeader = req.headers.get("Authorization") ?? "";
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
   try {
-    const admin = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
-    const token = authHeader.replace("Bearer ", "");
-    const { data: { user } } = await admin.auth.getUser(token);
-    return user?.id ?? null;
+    const { data: { user }, error } = await admin.auth.getUser(match[1]);
+    if (error || !user?.id) return null;
+    return { id: user.id, email: user.email ?? "" };
   } catch {
     return null;
   }
 }
 
 async function logApiUsage(
+  admin: SupabaseClient,
   userId: string,
-  apiType: "x_api" | "gemini",
+  apiType: "x_api" | "news_api",
   endpoint: string,
   resultCount: number,
 ): Promise<void> {
   try {
-    const admin = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
     await admin.from("api_usage_logs").insert({
       user_id: userId,
       api_type: apiType,
@@ -387,80 +528,173 @@ async function logApiUsage(
   }
 }
 
+function toStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((s): s is string => typeof s === "string" && s.trim() !== "")
+    : [];
+}
+
 Deno.serve(async (req: Request) => {
+  const cors = buildCorsHeaders(req);
+
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
+    return new Response(null, { status: 200, headers: cors });
+  }
+
+  if (req.method !== "POST") {
+    return respond({ error: "許可されていないメソッドです", code: "METHOD_NOT_ALLOWED" }, 405, cors);
   }
 
   try {
-    const userId = await resolveUserId(req);
-    const body = await req.json();
+    const admin = createAdminClient();
 
-    const queryAnd: string[] = Array.isArray(body?.query_and)
-      ? body.query_and.filter((s: unknown) => typeof s === "string" && s.trim())
-      : [];
-    const queryOr: string[] = Array.isArray(body?.query_or)
-      ? body.query_or.filter((s: unknown) => typeof s === "string" && s.trim())
-      : [];
-    const queryNot: string[] = Array.isArray(body?.query_not)
-      ? body.query_not.filter((s: unknown) => typeof s === "string" && s.trim())
-      : [];
-    const selectedSources: string[] = Array.isArray(body?.selected_sources)
-      ? body.selected_sources.filter((s: unknown) => typeof s === "string")
-      : [];
-    const limit = clampLimit(body?.limit);
+    // ① ログイン必須（未ログイン・anon キーのみの呼び出しは拒否）
+    const user = await resolveUser(admin, req);
+    if (!user) {
+      return respond({ error: "ログインが必要です", code: "UNAUTHENTICATED" }, 401, cors);
+    }
+
+    // ② @nua.ac.jp アカウントのみ許可
+    if (!ALLOWED_EMAIL_PATTERN.test(user.email)) {
+      return respond(
+        { error: "本サービスは @nua.ac.jp のアカウントでのみ利用できます", code: "DOMAIN_NOT_ALLOWED" },
+        403,
+        cors,
+      );
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await req.json();
+    } catch {
+      return respond({ error: "リクエスト形式が不正です", code: "BAD_REQUEST" }, 400, cors);
+    }
+
+    const queryAnd = toStringArray(body?.query_and);
+    const queryOr = toStringArray(body?.query_or);
+    const queryNot = toStringArray(body?.query_not);
+    const requestedSources = toStringArray(body?.selected_sources);
+
+    // ロール別の上限（1 回あたりの件数は上限に丸める）
+    const role = await resolveRole(admin, user.id);
+    const roleLimits = getRoleLimits(role);
+    const requestedLimit = clampLimit(body?.limit, roleLimits.maxPerSearch);
+
+    // 対象ソースは X とニュースのみ（未指定は両方）
+    const selectedSources = requestedSources.filter(
+      (s): s is SupportedSource => (SUPPORTED_SOURCES as readonly string[]).includes(s),
+    );
+    if (requestedSources.length > 0 && selectedSources.length === 0) {
+      return respond(
+        { error: "対応していない検索ソースです（X またはニュースを選択してください）", code: "UNSUPPORTED_SOURCE" },
+        400,
+        cors,
+      );
+    }
 
     if (queryAnd.length === 0 && queryOr.length === 0) {
-      return respond({ results: [], message: "キーワードが指定されていません" });
+      return respond({ results: [], message: "キーワードが指定されていません" }, 200, cors);
     }
 
-    const wantsTwitter =
-      selectedSources.length === 0 || selectedSources.includes("twitter");
-    const webSources = selectedSources.filter((s) => s !== "twitter");
-    const wantsWeb =
-      selectedSources.length === 0 || webSources.length > 0;
-
-    const effectiveWebSources =
-      webSources.length > 0
-        ? webSources
-        : ["news", "blog", "web"];
-
-    const twitterLimit = wantsTwitter
-      ? (wantsWeb ? Math.ceil(limit * 0.4) : limit)
-      : 0;
-    const webLimit = wantsWeb
-      ? (wantsTwitter ? limit - twitterLimit : limit)
-      : 0;
-
-    const twitterPromise = wantsTwitter && twitterLimit > 0
-      ? searchTwitter(queryAnd, queryOr, queryNot, twitterLimit).catch(
-          (err) => { console.error("Twitter search failed:", err); return [] as SearchResult[]; },
-        )
-      : Promise.resolve([] as SearchResult[]);
-
-    const webPromise = wantsWeb && webLimit > 0
-      ? searchWeb(queryAnd, queryOr, queryNot, effectiveWebSources, webLimit).catch(
-          (err) => { console.error("Gemini search failed:", err); return [] as SearchResult[]; },
-        )
-      : Promise.resolve([] as SearchResult[]);
-
-    const [twitterResults, webResults] = await Promise.all([twitterPromise, webPromise]);
-    const merged = [...twitterResults, ...webResults].slice(0, limit);
-
-    if (userId) {
-      const logPromises: Promise<void>[] = [];
-      if (wantsTwitter && twitterLimit > 0) {
-        logPromises.push(logApiUsage(userId, "x_api", "tweets/search/recent", twitterResults.length));
-      }
-      if (wantsWeb && webLimit > 0) {
-        logPromises.push(logApiUsage(userId, "gemini", "generateContent+grounding", webResults.length));
-      }
-      await Promise.all(logPromises);
+    // ③ 1 日あたりの取得件数の上限（外部 API を呼ぶ前に予約。失敗時は安全側に倒して拒否）
+    const { data: quotaData, error: quotaError } = await admin.rpc(
+      "consume_search_quota",
+      {
+        p_user_id: user.id,
+        p_daily_item_limit: roleLimits.dailyItemLimit,
+        p_requested_items: requestedLimit,
+      },
+    );
+    if (quotaError || !quotaData) {
+      console.error("consume_search_quota failed:", quotaError);
+      return respond({ error: "利用枠の確認に失敗しました", code: "QUOTA_CHECK_FAILED" }, 500, cors);
+    }
+    const quota = quotaData as QuotaResult;
+    if (!quota.allowed) {
+      return respond(
+        {
+          error: `本日の取得件数の上限（${quota.daily_limit}件）に達しました。明日以降に再度お試しください。`,
+          code: "QUOTA_EXCEEDED",
+          quota: { ...quota, max_per_search: roleLimits.maxPerSearch },
+        },
+        429,
+        cors,
+      );
     }
 
-    return respond({ results: merged });
+    const warnings: string[] = [];
+    const limit = quota.granted;
+    if (limit < requestedLimit) {
+      warnings.push(`本日の残り枠に合わせて、取得件数を ${limit} 件に調整しました`);
+    }
+
+    const wantsTwitter = selectedSources.length === 0 || selectedSources.includes("twitter");
+    const wantsNews = selectedSources.length === 0 || selectedSources.includes("news");
+
+    // 両方選択時は X に 40%、ニュースに 60% を割り当てる
+    const twitterLimit = wantsTwitter ? (wantsNews ? Math.ceil(limit * 0.4) : limit) : 0;
+    const newsLimit = wantsNews ? (wantsTwitter ? limit - twitterLimit : limit) : 0;
+
+    const twitterPromise = twitterLimit > 0
+      ? searchTwitter(queryAnd, queryOr, queryNot, twitterLimit).catch((err) => {
+          console.error("Twitter search failed:", err);
+          warnings.push("X の検索に失敗しました");
+          return [] as SearchResult[];
+        })
+      : Promise.resolve([] as SearchResult[]);
+
+    const newsPromise = newsLimit > 0
+      ? searchNews(queryAnd, queryOr, queryNot, newsLimit).catch((err) => {
+          console.error("News search failed:", err);
+          warnings.push(err instanceof UserFacingError ? err.message : "ニュースの検索に失敗しました");
+          return [] as SearchResult[];
+        })
+      : Promise.resolve([] as SearchResult[]);
+
+    const [twitterResults, newsResults] = await Promise.all([twitterPromise, newsPromise]);
+    const merged = [...twitterResults, ...newsResults].slice(0, limit);
+
+    // 利用ログは認証済みユーザーについて必ず記録する
+    const logPromises: Promise<void>[] = [];
+    if (twitterLimit > 0) {
+      logPromises.push(logApiUsage(admin, user.id, "x_api", "tweets/search/recent", twitterResults.length));
+    }
+    if (newsLimit > 0) {
+      const provider = (Deno.env.get("NEWS_PROVIDER") ?? "gnews").trim().toLowerCase();
+      logPromises.push(logApiUsage(admin, user.id, "news_api", `${provider}:search`, newsResults.length));
+    }
+    await Promise.all(logPromises);
+
+    // 予約した件数を、実際に取得できた件数に確定（減額のみ）
+    let dailyUsed = quota.daily_used;
+    if (merged.length < quota.granted && quota.event_id) {
+      const { error: settleError } = await admin.rpc("settle_search_quota", {
+        p_event_id: quota.event_id,
+        p_item_count: merged.length,
+      });
+      if (settleError) {
+        console.error("settle_search_quota failed:", settleError);
+      } else {
+        dailyUsed = quota.daily_used - quota.granted + merged.length;
+      }
+    }
+
+    return respond(
+      {
+        results: merged,
+        quota: {
+          daily_used: dailyUsed,
+          daily_limit: quota.daily_limit,
+          max_per_search: roleLimits.maxPerSearch,
+          granted: quota.granted,
+        },
+        warnings,
+      },
+      200,
+      cors,
+    );
   } catch (err) {
     console.error("search-proxy failed:", err);
-    return respond({ error: "検索処理に失敗しました" }, 500);
+    return respond({ error: "検索処理に失敗しました", code: "INTERNAL_ERROR" }, 500, cors);
   }
 });
